@@ -140,7 +140,7 @@ jobs:
               env = dict(os.environ, HOME=str(home), XDG_CACHE_HOME=str(home / ".cache"),
                          XDG_CONFIG_HOME=str(home / ".config"), RUST_LOG="warn")
               args = ["qemu-riscv64", "-L", "/usr/riscv64-linux-gnu",
-                      str(binary.resolve()), "--mcp", "--graph-only", "--max-threads", "2",
+                      str(binary.resolve()), "--mcp", "--graph-only",
                       "--workspace", str(repo)]
               proc = subprocess.Popen(args, cwd=repo, env=env, stdin=subprocess.PIPE,
                                       stdout=subprocess.PIPE, stderr=None, text=True, bufsize=1)
