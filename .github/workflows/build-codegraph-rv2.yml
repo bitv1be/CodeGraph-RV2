@@ -1,0 +1,230 @@
+name: Build CodeGraph for Orange Pi RV2
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "CodeGraph upstream tag, branch or commit"
+        type: string
+        required: true
+        default: "v0.21.0"
+
+permissions:
+  contents: read
+
+jobs:
+  riscv64:
+    runs-on: ubuntu-24.04
+    container: debian:bookworm
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: riscv64gc-unknown-linux-gnu
+      PROFILE: rv64gcvb
+      ISA: rv64gcv_zba_zbb_zbs
+      ABI: lp64d
+      CARGO_TERM_COLOR: always
+      CARGO_NET_RETRY: "3"
+      CARGO_BUILD_JOBS: "4"
+      CC_riscv64gc_unknown_linux_gnu: riscv64-linux-gnu-gcc
+      CXX_riscv64gc_unknown_linux_gnu: riscv64-linux-gnu-g++
+      AR_riscv64gc_unknown_linux_gnu: riscv64-linux-gnu-ar
+      CFLAGS_riscv64gc_unknown_linux_gnu: "-march=rv64gcv_zba_zbb_zbs -mabi=lp64d"
+      CXXFLAGS_riscv64gc_unknown_linux_gnu: "-march=rv64gcv_zba_zbb_zbs -mabi=lp64d"
+      CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: riscv64-linux-gnu-gcc
+      CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C target-feature=+v,+zba,+zbb,+zbs"
+      BINDGEN_EXTRA_CLANG_ARGS_riscv64gc_unknown_linux_gnu: "--target=riscv64-linux-gnu --sysroot=/usr/riscv64-linux-gnu -I/usr/riscv64-linux-gnu/include"
+
+    steps:
+      - name: Install host and RISC-V build tools
+        run: |
+          set -euxo pipefail
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential clang libclang-dev cmake \
+            pkg-config python3 file xz-utils zstd qemu-user \
+            gcc-riscv64-linux-gnu g++-riscv64-linux-gnu \
+            binutils-riscv64-linux-gnu libc6-dev-riscv64-cross
+          curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs |
+            sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Checkout upstream CodeGraph
+        uses: actions/checkout@v4
+        with:
+          repository: codegraph-ai/CodeGraph
+          ref: ${{ inputs.upstream_ref }}
+          path: source
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        working-directory: source
+        run: |
+          set -euxo pipefail
+          channel="$(python3 - <<'PY'
+          import pathlib, tomllib
+          p = pathlib.Path("rust-toolchain.toml")
+          print(tomllib.loads(p.read_text())["toolchain"]["channel"] if p.exists() else "1.94.1")
+          PY
+          )"
+          rustup toolchain install "$channel" --profile minimal --target "$TARGET"
+          echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
+          RUSTUP_TOOLCHAIN="$channel" rustc --version
+          riscv64-linux-gnu-gcc --version
+          qemu-riscv64 --version
+
+      - name: Switch ONNX to dynamic loading
+        working-directory: source
+        run: |
+          set -euxo pipefail
+          # The upstream Linux build downloads architecture-specific ONNX binaries.
+          # RISC-V has no verified prebuilt runtime here. Keep the Rust API, but
+          # build with dynamic loading. Smoke-test with --graph-only; an optional
+          # compatible SpacemiT libonnxruntime.so can be loaded on the RV2 later.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("crates/codegraph-memory/Cargo.toml")
+          source = p.read_text()
+          old = '"ort-download-binaries"'
+          new = '"ort-load-dynamic"'
+          if old not in source:
+              raise SystemExit("Upstream ONNX features changed; review this port before building.")
+          p.write_text(source.replace(old, new))
+          PY
+          git diff -- crates/codegraph-memory/Cargo.toml
+          cargo tree -p codegraph-server --target "$TARGET" -e features -i ort-sys | tee /tmp/ort-features.txt
+          grep -q 'load-dynamic' /tmp/ort-features.txt
+          if grep -q 'download-binaries' /tmp/ort-features.txt; then
+            echo "ONNX binary download is still enabled for RISC-V"
+            exit 1
+          fi
+
+      - name: Cross-compile CodeGraph MCP server
+        working-directory: source
+        run: |
+          set -euxo pipefail
+          cargo build --release --locked --target "$TARGET" -p codegraph-server
+          binary="target/$TARGET/release/codegraph-server"
+          file "$binary"
+          riscv64-linux-gnu-readelf -h "$binary"
+          riscv64-linux-gnu-readelf -A "$binary"
+          riscv64-linux-gnu-readelf -d "$binary"
+          riscv64-linux-gnu-readelf --version-info "$binary" |
+            grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 1
+          riscv64-linux-gnu-strip --strip-unneeded "$binary"
+
+      - name: Smoke-test RISC-V binary with QEMU
+        working-directory: source
+        env:
+          QEMU_CPU: "rv64,v=true,vlen=256,elen=64,vext_spec=v1.0"
+        run: |
+          set -euxo pipefail
+          binary="target/$TARGET/release/codegraph-server"
+          qemu-riscv64 -L /usr/riscv64-linux-gnu "$binary" --version
+          qemu-riscv64 -L /usr/riscv64-linux-gnu "$binary" --help
+          # Also verify the actual stdio MCP transport without an ONNX runtime.
+          python3 - <<'PY'
+          import json, os, pathlib, queue, subprocess, tempfile, threading, time
+
+          binary = pathlib.Path("target") / os.environ["TARGET"] / "release" / "codegraph-server"
+          with tempfile.TemporaryDirectory() as tmp:
+              tmp = pathlib.Path(tmp)
+              home = tmp / "home"
+              repo = tmp / "repo"
+              home.mkdir()
+              repo.mkdir()
+              (repo / "go.mod").write_text("module smoke\n\ngo 1.23\n")
+              (repo / "main.go").write_text("package main\nfunc main() { helper() }\nfunc helper() {}\n")
+              env = dict(os.environ, HOME=str(home), XDG_CACHE_HOME=str(home / ".cache"),
+                         XDG_CONFIG_HOME=str(home / ".config"), RUST_LOG="warn")
+              args = ["qemu-riscv64", "-L", "/usr/riscv64-linux-gnu",
+                      str(binary.resolve()), "--mcp", "--graph-only", "--max-threads", "2",
+                      "--workspace", str(repo)]
+              proc = subprocess.Popen(args, cwd=repo, env=env, stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, stderr=None, text=True, bufsize=1)
+              messages = queue.Queue()
+
+              def read_messages():
+                  for line in proc.stdout:
+                      print(line.rstrip(), flush=True)
+                      try:
+                          messages.put(json.loads(line))
+                      except json.JSONDecodeError:
+                          pass
+                  messages.put(None)
+
+              threading.Thread(target=read_messages, daemon=True).start()
+
+              def send(message):
+                  proc.stdin.write(json.dumps(message) + "\n")
+                  proc.stdin.flush()
+
+              def request(request_id, method, params):
+                  send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
+                  deadline = time.monotonic() + 180
+                  while True:
+                      remaining = deadline - time.monotonic()
+                      if remaining <= 0:
+                          raise TimeoutError(method)
+                      message = messages.get(timeout=remaining)
+                      if message is None:
+                          raise RuntimeError(f"MCP exited: {proc.poll()}")
+                      if isinstance(message, dict) and message.get("id") == request_id:
+                          if "error" in message:
+                              raise RuntimeError(message["error"])
+                          return message["result"]
+
+              try:
+                  request(1, "initialize", {"protocolVersion": "2024-11-05", "capabilities": {},
+                                           "clientInfo": {"name": "rv2-ci-smoke", "version": "1.0"}})
+                  send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+                  result = request(2, "tools/list", {})
+                  assert result.get("tools"), "No MCP tools exposed"
+                  print("MCP tools:", len(result["tools"]))
+              finally:
+                  if proc.poll() is None:
+                      proc.terminate()
+                  try:
+                      proc.wait(timeout=10)
+                  except subprocess.TimeoutExpired:
+                      proc.kill()
+                      proc.wait()
+          PY
+
+      - name: Package target binary and provenance
+        working-directory: source
+        run: |
+          set -euxo pipefail
+          out="$GITHUB_WORKSPACE/dist"
+          mkdir -p "$out" package
+          cp "target/$TARGET/release/codegraph-server" package/
+          cp LICENSE package/
+          if [ -f NOTICE ]; then cp NOTICE package/; fi
+          {
+            echo "Upstream: https://github.com/codegraph-ai/CodeGraph"
+            echo "Commit: $(git rev-parse HEAD)"
+            echo "Target: $TARGET"
+            echo "ISA: $ISA"
+            echo "ABI: $ABI"
+            echo "Validated mode: --mcp --graph-only"
+            echo "Optional, untested inference backend: ORT_DYLIB_PATH=/path/to/libonnxruntime.so"
+            rustc --version
+            riscv64-linux-gnu-gcc --version | head -n 1
+            riscv64-linux-gnu-readelf -d package/codegraph-server
+            riscv64-linux-gnu-readelf --version-info package/codegraph-server
+          } > package/BUILD.txt
+          git diff -- crates/codegraph-memory/Cargo.toml Cargo.lock > package/riscv64.patch
+          name="codegraph-rv2-$PROFILE-glibc.tar.gz"
+          tar -czf "$out/$name" -C package .
+          cd "$out"
+          sha256sum "$name" > "$name.sha256"
+
+      - name: Upload RV2 build
+        uses: actions/upload-artifact@v4
+        with:
+          name: codegraph-rv2-rv64gcvb-glibc
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
