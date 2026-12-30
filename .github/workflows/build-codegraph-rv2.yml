@@ -14,8 +14,8 @@ permissions:
 
 jobs:
   riscv64:
-    runs-on: ubuntu-24.04
-    container: debian:bookworm
+    runs-on: ubuntu-latest
+    container: debian:stable
     timeout-minutes: 90
     defaults:
       run:
