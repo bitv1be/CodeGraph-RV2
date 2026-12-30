@@ -34,7 +34,7 @@ jobs:
       CFLAGS_riscv64gc_unknown_linux_gnu: "-march=rv64gcv_zba_zbb_zbs -mabi=lp64d"
       CXXFLAGS_riscv64gc_unknown_linux_gnu: "-march=rv64gcv_zba_zbb_zbs -mabi=lp64d"
       CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: riscv64-linux-gnu-gcc
-      CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C target-feature=+v,+zba,+zbb,+zbs"
+      CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C target-feature=+v,+zba,+zbb,+zbs -C link-arg=-latomic"
       BINDGEN_EXTRA_CLANG_ARGS_riscv64gc_unknown_linux_gnu: "--target=riscv64-linux-gnu --sysroot=/usr/riscv64-linux-gnu -I/usr/riscv64-linux-gnu/include"
 
     steps:
